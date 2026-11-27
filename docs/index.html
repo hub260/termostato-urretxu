@@ -39,7 +39,9 @@ button { cursor: pointer; font-weight: 600; padding: 8px 13px; background: #c3d7
 button:disabled { cursor: wait; opacity: .6; }
 button:focus-visible, input:focus-visible, a:focus-visible { outline: 2px solid var(--exterior); outline-offset: 2px; }
 .secundario, .periodos button { background: #19283a; color: #eef3fa; }
-.periodos { display: flex; gap: 5px; }
+.periodos { display: flex; align-items: center; flex-wrap: wrap; gap: 5px; }
+.selector-dia { display: flex; align-items: center; gap: 6px; }
+.selector-dia input { padding: 7px; background: #19283a; color: #eef3fa; }
 .periodos button[aria-pressed="true"] { background: #c3d7ff; color: #132139; }
 #grafica { position: relative; height: clamp(290px, 55vh, 500px); margin-top: 15px; }
 #vacio { padding: 28px 0; }
@@ -91,6 +93,7 @@ footer a { color: var(--exterior); }
             <button type="button" data-dias="1" aria-pressed="true">24 h</button>
             <button type="button" data-dias="7" aria-pressed="false">7 días</button>
             <button type="button" data-dias="30" aria-pressed="false">30 días</button>
+            <label class="selector-dia">Día <input id="dia-grafica" type="date"></label>
           </div>
         </div>
         <p id="vacio" hidden>Todavía no hay lecturas en este periodo.</p>
@@ -135,6 +138,19 @@ const fechaTabla = new Intl.DateTimeFormat("es-ES", {
 });
 const grados = new Intl.NumberFormat("es-ES", { minimumFractionDigits: 1, maximumFractionDigits: 1 });
 const minMs = 60_000;
+const diaMs = 24 * 60 * minMs;
+const selectorDia = porId("dia-grafica");
+const desfaseMadrid = new Intl.DateTimeFormat("es-ES", {
+  timeZone: "Europe/Madrid", timeZoneName: "longOffset",
+});
+
+function inicioDiaMadrid(dia) {
+  const medianoche = Date.parse(dia + "T00:00:00Z");
+  const zona = desfaseMadrid.formatToParts(medianoche).find(({ type }) => type === "timeZoneName").value;
+  const [, signo, horas, minutos] = zona.match(/([+-])(\d{2}):(\d{2})$/);
+  const desfase = (Number(horas) * 60 + Number(minutos)) * (signo === "+" ? 1 : -1);
+  return new Date(medianoche - desfase * minMs);
+}
 let cliente;
 let usuario;
 let dias = 1;
@@ -147,19 +163,21 @@ function estado(texto = "") {
   aviso.hidden = !texto;
 }
 
-async function lecturas(desde, hasta, incluirRele = true) {
+async function lecturas(desde, hasta, campos = "rele_encendido,calefaccion_segundos") {
   const filas = [];
   let cursor = null;
   do {
     let consulta = cliente.from("temperaturas")
-      .select(incluirRele ? "fecha,casa,objetivo,exterior,rele_encendido,calefaccion_segundos" : "fecha,casa,objetivo,exterior")
+      .select("fecha,casa,objetivo,exterior" + (campos ? "," + campos : ""))
       .gte("fecha", desde.toISOString())
-      .lte("fecha", hasta.toISOString())
+      .lt("fecha", hasta.toISOString())
       .order("fecha", { ascending: true })
       .limit(1000);
     if (cursor) consulta = consulta.gt("fecha", cursor);
     const { data, error } = await consulta;
-    if (incluirRele && error?.code === "42703") return lecturas(desde, hasta, false);
+    if (campos && error?.code === "42703") {
+      return lecturas(desde, hasta, campos.includes(",") ? "rele_encendido" : "");
+    }
     if (error) throw error;
     if (data.length === 0) break;
     filas.push(...data);
@@ -168,8 +186,7 @@ async function lecturas(desde, hasta, incluirRele = true) {
   return filas;
 }
 
-function tiemposDiarios(filas, hasta, numeroDias) {
-  const hoy = diaUrretxu.format(hasta);
+function tiemposDiarios(filas, hasta, numeroDias, hoy) {
   const primerDia = Date.parse(hoy + "T00:00:00Z");
   const diasPorFecha = new Map();
   for (let i = 0; i < numeroDias; i++) {
@@ -193,8 +210,13 @@ function tiemposDiarios(filas, hasta, numeroDias) {
   return [...diasPorFecha.values()];
 }
 
-function dibujarEncendido(filas, hasta) {
-  const resumen = hasta ? tiemposDiarios(filas, hasta, dias) : [];
+function textoTiempo(dato) {
+  if (!dato || (dato.segundosContador == null && !dato.muestras)) return "Sin datos";
+  const minutos = Math.floor(dato.segundosContador == null ? dato.minutos : dato.segundosContador / 60);
+  return Math.floor(minutos / 60) + " h " + (minutos % 60) + " min";
+}
+
+function dibujarEncendido(resumen) {
   const tieneDatos = (dato) => dato.segundosContador != null || dato.muestras > 0;
   const hayDatos = resumen.some(tieneDatos);
   porId("encendido-vacio").hidden = hayDatos;
@@ -208,17 +230,17 @@ function dibujarEncendido(filas, hasta) {
     nombre.scope = "row";
     nombre.textContent = fechaTabla.format(dato.dia);
     const tiempo = document.createElement("td");
-    const minutos = Math.floor(dato.segundosContador == null ? dato.minutos : dato.segundosContador / 60);
-    tiempo.textContent = tieneDatos(dato)
-      ? Math.floor(minutos / 60) + " h " + (minutos % 60) + " min"
-      : "Sin datos";
+    tiempo.textContent = textoTiempo(dato);
     fila.append(nombre, tiempo);
     porId("encendido-dias").append(fila);
   }
 }
 
-function dibujar(filas, desde, hasta) {
-  dibujarEncendido(filas, hasta);
+function dibujar(filas, desde, hasta, diaSeleccionado = "") {
+  const resumen = hasta
+    ? tiemposDiarios(filas, hasta, diaSeleccionado ? 1 : dias, diaSeleccionado || diaUrretxu.format(hasta))
+    : [];
+  dibujarEncendido(resumen);
   if (desde) filas = filas.filter((fila) => Date.parse(fila.fecha) >= +desde);
   const ultima = filas.at(-1);
   for (const { campo } of series) {
@@ -235,7 +257,7 @@ function dibujar(filas, desde, hasta) {
   grafico = undefined;
   if (!ultima) return;
 
-  const formatoEje = dias === 1 ? hora : fecha;
+  const formatoEje = diaSeleccionado || dias === 1 ? hora : fecha;
   const puntos = [];
   function cerrarTramo(punto) {
     const fin = Math.min(punto.x + 5 * minMs, +hasta);
@@ -266,8 +288,8 @@ function dibujar(filas, desde, hasta) {
         pointHoverRadius: 4,
         borderWidth: 2,
         segment: campo === "objetivo" ? {
-          borderColor: ({ p0 }) => p0.raw.rele === true ? "#ff626b" : color,
-          borderWidth: ({ p0 }) => p0.raw.rele === true ? 5 : 2,
+          borderColor: ({ p0DataIndex }) => puntos[p0DataIndex].rele_encendido === true ? "#ff626b" : color,
+          borderWidth: ({ p0DataIndex }) => puntos[p0DataIndex].rele_encendido === true ? 5 : 2,
         } : undefined,
         stepped: escalon ?? false,
         spanGaps: false,
@@ -281,7 +303,20 @@ function dibujar(filas, desde, hasta) {
       maintainAspectRatio: false,
       interaction: { mode: "index", intersect: false },
       plugins: {
-        legend: { labels: { color: "#eef3fa", boxWidth: 14 } },
+        legend: {
+          labels: {
+            color: "#eef3fa",
+            boxWidth: 14,
+            generateLabels(grafica) {
+              const etiquetas = Chart.defaults.plugins.legend.labels.generateLabels(grafica);
+              if (diaSeleccionado) {
+                const objetivo = etiquetas.find((etiqueta) => etiqueta.text === "Objetivo");
+                if (objetivo) objetivo.text += " · Calefacción: " + textoTiempo(resumen[0]);
+              }
+              return etiquetas;
+            },
+          },
+        },
         tooltip: {
           callbacks: {
             title: (items) => {
@@ -316,15 +351,21 @@ function dibujar(filas, desde, hasta) {
 async function actualizar() {
   if (!usuario) return;
   const actual = ++peticion;
-  const hasta = new Date();
-  const desde = new Date(+hasta - dias * 24 * 60 * minMs);
+  const ahora = new Date();
+  selectorDia.max = diaUrretxu.format(ahora);
+  const diaSeleccionado = selectorDia.validity.valid ? selectorDia.value : "";
+  const siguiente = diaSeleccionado
+    ? new Date(Date.parse(diaSeleccionado + "T00:00:00Z") + diaMs).toISOString().slice(0, 10)
+    : "";
+  const hasta = siguiente ? new Date(Math.min(+ahora, +inicioDiaMadrid(siguiente))) : ahora;
+  const desde = diaSeleccionado ? inicioDiaMadrid(diaSeleccionado) : new Date(+hasta - dias * diaMs);
   porId("panel").setAttribute("aria-busy", "true");
   estado("Cargando lecturas…");
   try {
-    const margen = new Date(+desde - 60 * minMs);
+    const margen = diaSeleccionado ? desde : new Date(+desde - 60 * minMs);
     const filas = await lecturas(margen, hasta);
     if (actual !== peticion) return;
-    dibujar(filas, desde, hasta);
+    dibujar(filas, desde, hasta, diaSeleccionado);
     estado();
   } catch {
     if (actual === peticion) estado("No se pudo consultar el histórico. Puedes volver a seleccionar el periodo para reintentar.");
@@ -370,12 +411,20 @@ function iniciar() {
 
   for (const boton of periodos) {
     boton.addEventListener("click", () => {
+      selectorDia.value = "";
       dias = Number(boton.dataset.dias);
       for (const otro of periodos) otro.setAttribute("aria-pressed", String(otro === boton));
       actualizar();
     });
   }
 
+  selectorDia.addEventListener("change", () => {
+    if (!selectorDia.validity.valid) return;
+    for (const boton of periodos) {
+      boton.setAttribute("aria-pressed", String(!selectorDia.value && Number(boton.dataset.dias) === dias));
+    }
+    actualizar();
+  });
   porId("acceso").addEventListener("submit", async (evento) => {
     evento.preventDefault();
     const formulario = evento.currentTarget;
