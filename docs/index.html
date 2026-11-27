@@ -100,7 +100,7 @@ footer a { color: var(--exterior); }
         </div>
         <p id="vacio" hidden>Todavía no hay lecturas en este periodo.</p>
         <div id="grafica" hidden><canvas id="grafico" role="img" aria-label="Temperaturas interior, objetivo y exterior en grados Celsius"></canvas></div>
-        <p class="nota" id="nota-rele">El tramo rojo más grueso indica que el relé estaba encendido en la muestra.</p>
+        <p class="nota" id="nota-rele">La línea objetivo roja indica calefacción. La marca roja inferior indica que el Shelly se encendió manualmente con el termostato apagado.</p>
         <p class="nota" id="nota-anual" hidden>Cada punto muestra la temperatura media del día. Un punto rojo en la línea objetivo indica que hubo calefacción ese día.</p>
         <p class="nota" id="actualizacion"></p>
       </section>
@@ -169,7 +169,7 @@ function estado(texto = "") {
   aviso.hidden = !texto;
 }
 
-async function lecturas(desde, hasta, campos = "rele_encendido,calefaccion_segundos") {
+async function lecturas(desde, hasta, campos = "rele_encendido,calefaccion_segundos,termostato_apagado") {
   const filas = [];
   let cursor = null;
   do {
@@ -182,7 +182,7 @@ async function lecturas(desde, hasta, campos = "rele_encendido,calefaccion_segun
     if (cursor) consulta = consulta.gt("fecha", cursor);
     const { data, error } = await consulta;
     if (campos && error?.code === "42703") {
-      return lecturas(desde, hasta, campos.includes(",") ? "rele_encendido" : "");
+      return lecturas(desde, hasta, campos.split(",").slice(0, -1).join(","));
     }
     if (error) throw error;
     if (data.length === 0) break;
@@ -190,6 +190,27 @@ async function lecturas(desde, hasta, campos = "rele_encendido,calefaccion_segun
     cursor = data.at(-1).fecha;
   } while (true);
   return filas;
+}
+
+async function encendidosManuales(desde, hasta) {
+  const intervalos = [];
+  let cursor = null;
+  do {
+    let consulta = cliente.from("encendidos_manuales").select("inicio,fin")
+      .lt("inicio", hasta.toISOString())
+      .or("fin.gt." + desde.toISOString() + ",and(fin.is.null,inicio.gte." +
+        new Date(+desde - 35_000).toISOString() + ")")
+      .order("inicio", { ascending: true }).limit(1000);
+    if (cursor) consulta = consulta.gt("inicio", cursor);
+    const { data, error } = await consulta;
+    if (error?.code === "42P01" || error?.code === "PGRST205") return [];
+    if (error) throw error;
+    if (data.length === 0) return intervalos;
+    intervalos.push(...data.map(({ inicio, fin }) => ({
+      inicio: Date.parse(inicio), fin: fin == null ? null : Date.parse(fin),
+    })));
+    cursor = data.at(-1).inicio;
+  } while (true);
 }
 
 async function primeraLectura() {
@@ -206,10 +227,10 @@ function mostrarVistaAnual(activa) {
 }
 
 function segundosEncendida(dato) {
-  return dato.segundosContador ?? (dato.muestras ? dato.minutos * 60 : null);
+  return dato.segundosContador ?? (dato.muestras || dato.segundosManuales ? dato.minutos * 60 + dato.segundosManuales : null);
 }
 
-function tiemposDiarios(filas, hasta, numeroDias, hoy) {
+function tiemposDiarios(filas, hasta, numeroDias, hoy, manuales) {
   const primerDia = Date.parse(hoy + "T00:00:00Z");
   const diasPorFecha = new Map();
   for (let i = 0; i < numeroDias; i++) {
@@ -217,7 +238,7 @@ function tiemposDiarios(filas, hasta, numeroDias, hoy) {
     const clave = dia.toISOString().slice(0, 10);
     const siguiente = new Date(+dia + diaMs).toISOString().slice(0, 10);
     const fin = Math.min(+hasta, +inicioDiaMadrid(siguiente));
-    diasPorFecha.set(clave, { dia, fin, minutos: 0, muestras: 0, segundosContador: null });
+    diasPorFecha.set(clave, { dia, fin, minutos: 0, muestras: 0, segundosContador: null, segundosManuales: 0 });
   }
   for (const [indice, fila] of filas.entries()) {
     const instante = Date.parse(fila.fecha);
@@ -228,10 +249,22 @@ function tiemposDiarios(filas, hasta, numeroDias, hoy) {
     }
     if (typeof fila.rele_encendido !== "boolean") continue;
     dato.muestras++;
-    if (fila.rele_encendido) {
+    if (fila.rele_encendido && fila.termostato_apagado !== true) {
       const siguiente = filas[indice + 1]?.fecha;
       const fin = Math.min(dato.fin, instante + 5 * minMs, siguiente ? Date.parse(siguiente) : Infinity);
       dato.minutos += Math.max(0, (fin - instante) / minMs);
+    }
+  }
+  for (const tramo of manuales) {
+    if (tramo.fin == null) continue;
+    let inicio = tramo.inicio;
+    while (inicio < tramo.fin && inicio < +hasta) {
+      const clave = diaUrretxu.format(inicio);
+      const dato = diasPorFecha.get(clave);
+      const siguiente = new Date(Date.parse(clave) + diaMs).toISOString().slice(0, 10);
+      const fin = Math.min(tramo.fin, +inicioDiaMadrid(siguiente), +hasta);
+      if (dato) dato.segundosManuales += (fin - inicio) / 1000;
+      inicio = fin;
     }
   }
   return [...diasPorFecha.values()];
@@ -239,12 +272,14 @@ function tiemposDiarios(filas, hasta, numeroDias, hoy) {
 
 function textoTiempo(segundos) {
   if (segundos == null) return "Sin datos";
-  const minutos = Math.floor(segundos / 60);
-  return Math.floor(minutos / 60) + " h " + (minutos % 60) + " min";
+  const total = Math.floor(segundos);
+  const minutos = Math.floor(total / 60);
+  const resto = total % 60;
+  return Math.floor(minutos / 60) + " h " + (minutos % 60) + " min" + (resto ? " " + resto + " s" : "");
 }
 
 function dibujarEncendido(resumen) {
-  const tieneDatos = (dato) => dato.segundosContador != null || dato.muestras > 0;
+  const tieneDatos = (dato) => segundosEncendida(dato) != null;
   const hayDatos = resumen.some(tieneDatos);
   porId("encendido-vacio").hidden = hayDatos;
   porId("encendido-tabla").hidden = !hayDatos;
@@ -288,7 +323,36 @@ function mediasDiarias(filas, resumen) {
   });
 }
 
-function dibujar(filas, desde, hasta, diaSeleccionado = "", anioSeleccionado = "") {
+function marcasManuales(manuales) {
+  return {
+    id: "encendidoManual",
+    afterDatasetsDraw(grafica) {
+      const { ctx, chartArea, scales } = grafica;
+      const { left, right, bottom } = chartArea;
+      ctx.save();
+      ctx.strokeStyle = "#ff626b";
+      ctx.lineWidth = 4;
+      ctx.beginPath();
+      for (const { inicio, fin } of manuales) {
+        const inicioVisible = Math.max(inicio, scales.x.min);
+        const finVisible = Math.min(fin ?? inicio + 35_000, scales.x.max);
+        if (finVisible <= inicioVisible) continue;
+        const x = Math.min(right - 3, Math.max(left, scales.x.getPixelForValue(inicioVisible)));
+        const final = Math.min(right, Math.max(x + 3, scales.x.getPixelForValue(finVisible)));
+        ctx.moveTo(x, bottom - 2);
+        ctx.lineTo(final, bottom - 2);
+      }
+      ctx.stroke();
+      ctx.restore();
+    },
+  };
+}
+
+function termostatoCalentando(punto) {
+  return punto.rele_encendido === true && punto.termostato_apagado !== true;
+}
+
+function dibujar(filas, desde, hasta, diaSeleccionado = "", anioSeleccionado = "", manuales = []) {
   const ultimoDia = hasta ? diaSeleccionado || diaUrretxu.format(anioSeleccionado ? Math.max(+desde, +hasta - 1) : hasta) : "";
   const numeroDias = anioSeleccionado
     ? (Date.parse(ultimoDia) - Date.parse(anioSeleccionado + "-01-01")) / diaMs + 1
@@ -296,7 +360,7 @@ function dibujar(filas, desde, hasta, diaSeleccionado = "", anioSeleccionado = "
   porId("nota-rele").hidden = Boolean(anioSeleccionado);
   porId("nota-anual").hidden = !anioSeleccionado || filas.length === 0;
   const resumen = hasta
-    ? tiemposDiarios(filas, hasta, numeroDias, ultimoDia)
+    ? tiemposDiarios(filas, hasta, numeroDias, ultimoDia, manuales)
     : [];
   dibujarEncendido(resumen);
   if (desde) filas = filas.filter((fila) => Date.parse(fila.fecha) >= +desde);
@@ -320,7 +384,7 @@ function dibujar(filas, desde, hasta, diaSeleccionado = "", anioSeleccionado = "
   if (!anioSeleccionado) {
     function cerrarTramo(punto) {
       const fin = Math.min(punto.x + 5 * minMs, +hasta);
-      if (punto.rele_encendido === true && fin > punto.x) {
+      if (termostatoCalentando(punto) && fin > punto.x) {
         puntos.push({ x: fin, objetivo: punto.objetivo, rele_encendido: true });
       }
     }
@@ -338,6 +402,7 @@ function dibujar(filas, desde, hasta, diaSeleccionado = "", anioSeleccionado = "
 
   grafico = new Chart(porId("grafico"), {
     type: "line",
+    plugins: !anioSeleccionado && manuales.length ? [marcasManuales(manuales)] : [],
     data: {
       datasets: series.map(({ campo, nombre, color, escalon }) => ({
         label: nombre,
@@ -351,8 +416,8 @@ function dibujar(filas, desde, hasta, diaSeleccionado = "", anioSeleccionado = "
         pointHoverRadius: 4,
         borderWidth: 2,
         segment: !anioSeleccionado && campo === "objetivo" ? {
-          borderColor: ({ p0DataIndex }) => puntos[p0DataIndex].rele_encendido === true ? "#ff626b" : color,
-          borderWidth: ({ p0DataIndex }) => puntos[p0DataIndex].rele_encendido === true ? 5 : 2,
+          borderColor: ({ p0DataIndex }) => termostatoCalentando(puntos[p0DataIndex]) ? "#ff626b" : color,
+          borderWidth: ({ p0DataIndex }) => termostatoCalentando(puntos[p0DataIndex]) ? 5 : 2,
         } : undefined,
         stepped: anioSeleccionado ? false : escalon ?? false,
         spanGaps: false,
@@ -436,12 +501,13 @@ async function dibujarAnio(ahora, actual) {
     const fin = new Date(Math.min(+finMes, +hasta));
     if (inicio < fin) consultas.push([inicio, fin]);
   }
+  const manuales = await encendidosManuales(desde, hasta);
   const filas = [];
   for (let i = 0; i < consultas.length && actual === peticion; i += 4) {
     const meses = await Promise.all(consultas.slice(i, i + 4).map(([inicio, fin]) => lecturas(inicio, fin)));
     for (const mes of meses) filas.push(...mes);
   }
-  if (actual === peticion) dibujar(filas, desde, hasta, "", anio);
+  if (actual === peticion) dibujar(filas, desde, hasta, "", anio, manuales);
 }
 
 async function actualizar() {
@@ -462,8 +528,8 @@ async function actualizar() {
       await dibujarAnio(ahora, actual);
     } else {
       const margen = diaSeleccionado ? desde : new Date(+desde - 60 * minMs);
-      const filas = await lecturas(margen, hasta);
-      if (actual === peticion) dibujar(filas, desde, hasta, diaSeleccionado);
+      const [filas, manuales] = await Promise.all([lecturas(margen, hasta), encendidosManuales(margen, hasta)]);
+      if (actual === peticion) dibujar(filas, desde, hasta, diaSeleccionado, "", manuales);
     }
     if (actual === peticion) estado();
   } catch {
