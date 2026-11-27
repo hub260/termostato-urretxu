@@ -50,6 +50,10 @@ button:focus-visible, input:focus-visible, a:focus-visible { outline: 2px solid 
 #acceso button { margin-top: 8px; }
 .nota, footer { color: var(--texto-secundario); font-size: .875rem; }
 .nota { margin-top: 11px; }
+.encendido { margin-top: 16px; }
+.encendido table { width: 100%; border-collapse: collapse; margin-top: 8px; font-variant-numeric: tabular-nums; }
+.encendido th, .encendido td { padding: 8px 0; text-align: left; border-bottom: 1px solid var(--borde); }
+.encendido th:last-child, .encendido td:last-child { text-align: right; }
 footer { margin-top: 12px; }
 footer a { color: var(--exterior); }
 </style>
@@ -91,7 +95,17 @@ footer a { color: var(--exterior); }
         </div>
         <p id="vacio" hidden>Todavía no hay lecturas en este periodo.</p>
         <div id="grafica" hidden><canvas id="grafico" role="img" aria-label="Temperaturas interior, objetivo y exterior en grados Celsius"></canvas></div>
+        <p class="nota">El tramo rojo más grueso indica que el relé estaba encendido en la muestra.</p>
         <p class="nota" id="actualizacion"></p>
+      </section>
+      <section class="tarjeta encendido" aria-labelledby="titulo-encendido">
+        <h2 id="titulo-encendido">Calefacción encendida por día</h2>
+        <p class="nota" id="encendido-nota">El contador del Shelly se guarda cada 5 minutos. Cuando falta el contador, el tiempo se estima con las lecturas del relé disponibles.</p>
+        <table id="encendido-tabla" aria-describedby="encendido-nota" hidden>
+          <thead><tr><th scope="col">Día</th><th scope="col">Tiempo encendida</th></tr></thead>
+          <tbody id="encendido-dias"></tbody>
+        </table>
+        <p class="nota" id="encendido-vacio">Todavía no hay lecturas del relé.</p>
       </section>
       <footer>Temperatura exterior estimada por <a href="https://open-meteo.com/">Open-Meteo</a>.</footer>
     </section>
@@ -113,6 +127,12 @@ const hora = new Intl.DateTimeFormat("es-ES", {
 const fecha = new Intl.DateTimeFormat("es-ES", {
   timeZone: "Europe/Madrid", day: "numeric", month: "short",
 });
+const diaUrretxu = new Intl.DateTimeFormat("sv-SE", {
+  timeZone: "Europe/Madrid", year: "numeric", month: "2-digit", day: "2-digit",
+});
+const fechaTabla = new Intl.DateTimeFormat("es-ES", {
+  timeZone: "UTC", weekday: "short", day: "numeric", month: "short",
+});
 const grados = new Intl.NumberFormat("es-ES", { minimumFractionDigits: 1, maximumFractionDigits: 1 });
 const minMs = 60_000;
 let cliente;
@@ -127,18 +147,19 @@ function estado(texto = "") {
   aviso.hidden = !texto;
 }
 
-async function lecturas(desde, hasta) {
+async function lecturas(desde, hasta, incluirRele = true) {
   const filas = [];
   let cursor = null;
   do {
     let consulta = cliente.from("temperaturas")
-      .select("fecha,casa,objetivo,exterior")
+      .select(incluirRele ? "fecha,casa,objetivo,exterior,rele_encendido,calefaccion_segundos" : "fecha,casa,objetivo,exterior")
       .gte("fecha", desde.toISOString())
       .lte("fecha", hasta.toISOString())
       .order("fecha", { ascending: true })
       .limit(1000);
     if (cursor) consulta = consulta.gt("fecha", cursor);
     const { data, error } = await consulta;
+    if (incluirRele && error?.code === "42703") return lecturas(desde, hasta, false);
     if (error) throw error;
     if (data.length === 0) break;
     filas.push(...data);
@@ -147,7 +168,58 @@ async function lecturas(desde, hasta) {
   return filas;
 }
 
+function tiemposDiarios(filas, hasta, numeroDias) {
+  const hoy = diaUrretxu.format(hasta);
+  const primerDia = Date.parse(hoy + "T00:00:00Z");
+  const diasPorFecha = new Map();
+  for (let i = 0; i < numeroDias; i++) {
+    const dia = new Date(primerDia - i * 24 * 60 * minMs);
+    const clave = dia.toISOString().slice(0, 10);
+    diasPorFecha.set(clave, { dia, minutos: 0, muestras: 0, segundosContador: null });
+  }
+  for (const fila of filas) {
+    const instante = Date.parse(fila.fecha);
+    const dato = diasPorFecha.get(diaUrretxu.format(instante));
+    if (!dato) continue;
+    if (Number.isFinite(fila.calefaccion_segundos)) {
+      dato.segundosContador = Math.max(dato.segundosContador ?? 0, fila.calefaccion_segundos);
+    }
+    if (typeof fila.rele_encendido !== "boolean") continue;
+    dato.muestras++;
+    if (fila.rele_encendido) {
+      dato.minutos += Math.min(5, Math.max(0, (+hasta - instante) / minMs));
+    }
+  }
+  return [...diasPorFecha.values()];
+}
+
+function dibujarEncendido(filas, hasta) {
+  const resumen = hasta ? tiemposDiarios(filas, hasta, dias) : [];
+  const tieneDatos = (dato) => dato.segundosContador != null || dato.muestras > 0;
+  const hayDatos = resumen.some(tieneDatos);
+  porId("encendido-vacio").hidden = hayDatos;
+  porId("encendido-tabla").hidden = !hayDatos;
+  porId("encendido-dias").replaceChildren();
+  if (!hayDatos) return;
+
+  for (const dato of resumen) {
+    const fila = document.createElement("tr");
+    const nombre = document.createElement("th");
+    nombre.scope = "row";
+    nombre.textContent = fechaTabla.format(dato.dia);
+    const tiempo = document.createElement("td");
+    const minutos = Math.floor(dato.segundosContador == null ? dato.minutos : dato.segundosContador / 60);
+    tiempo.textContent = tieneDatos(dato)
+      ? Math.floor(minutos / 60) + " h " + (minutos % 60) + " min"
+      : "Sin datos";
+    fila.append(nombre, tiempo);
+    porId("encendido-dias").append(fila);
+  }
+}
+
 function dibujar(filas, desde, hasta) {
+  dibujarEncendido(filas, hasta);
+  if (desde) filas = filas.filter((fila) => Date.parse(fila.fecha) >= +desde);
   const ultima = filas.at(-1);
   for (const { campo } of series) {
     const valor = ultima?.[campo];
@@ -165,24 +237,38 @@ function dibujar(filas, desde, hasta) {
 
   const formatoEje = dias === 1 ? hora : fecha;
   const puntos = [];
+  function cerrarTramo(punto) {
+    const fin = Math.min(punto.x + 5 * minMs, +hasta);
+    if (punto.rele_encendido === true && fin > punto.x) {
+      puntos.push({ x: fin, objetivo: punto.objetivo, rele_encendido: true });
+    }
+  }
   for (const fila of filas) {
     const x = Date.parse(fila.fecha);
     const anterior = puntos.at(-1);
-    if (anterior && x - anterior.x > 8 * minMs) puntos.push({ x: anterior.x + 5 * minMs });
+    if (anterior && x - anterior.x > 8 * minMs) {
+      cerrarTramo(anterior);
+      puntos.push({ x: anterior.x + 5 * minMs + 1 });
+    }
     puntos.push({ ...fila, x });
   }
+  cerrarTramo(puntos.at(-1));
 
   grafico = new Chart(porId("grafico"), {
     type: "line",
     data: {
       datasets: series.map(({ campo, nombre, color, escalon }) => ({
         label: nombre,
-        data: puntos.map((punto) => ({ x: punto.x, y: punto[campo] ?? null })),
+        data: puntos.map((punto) => ({ x: punto.x, y: punto[campo] ?? null, rele: punto.rele_encendido })),
         borderColor: color,
         backgroundColor: color,
         pointRadius: puntos.length === 1 ? 3 : 0,
         pointHoverRadius: 4,
         borderWidth: 2,
+        segment: campo === "objetivo" ? {
+          borderColor: ({ p0 }) => p0.raw.rele === true ? "#ff626b" : color,
+          borderWidth: ({ p0 }) => p0.raw.rele === true ? 5 : 2,
+        } : undefined,
         stepped: escalon ?? false,
         spanGaps: false,
       })),
@@ -235,7 +321,8 @@ async function actualizar() {
   porId("panel").setAttribute("aria-busy", "true");
   estado("Cargando lecturas…");
   try {
-    const filas = await lecturas(desde, hasta);
+    const margen = new Date(+desde - 60 * minMs);
+    const filas = await lecturas(margen, hasta);
     if (actual !== peticion) return;
     dibujar(filas, desde, hasta);
     estado();
