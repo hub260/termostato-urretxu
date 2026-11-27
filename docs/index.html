@@ -34,14 +34,14 @@ h2 { font-size: 1.05rem; }
 .interior p { color: var(--interior); }
 .objetivo p { color: var(--objetivo); }
 .exterior p { color: var(--exterior); }
-button, input { font: inherit; border: 1px solid var(--borde); border-radius: 9px; }
+button, input, select { font: inherit; border: 1px solid var(--borde); border-radius: 9px; }
 button { cursor: pointer; font-weight: 600; padding: 8px 13px; background: #c3d7ff; color: #132139; }
 button:disabled { cursor: wait; opacity: .6; }
 button:focus-visible, input:focus-visible, a:focus-visible { outline: 2px solid var(--exterior); outline-offset: 2px; }
 .secundario, .periodos button { background: #19283a; color: #eef3fa; }
 .periodos { display: flex; align-items: center; flex-wrap: wrap; gap: 5px; }
 .selector-dia { display: flex; align-items: center; gap: 6px; }
-.selector-dia input { padding: 7px; background: #19283a; color: #eef3fa; }
+.selector-dia input, .selector-dia select { padding: 7px; background: #19283a; color: #eef3fa; }
 .periodos button[aria-pressed="true"] { background: #c3d7ff; color: #132139; }
 #grafica { position: relative; height: clamp(290px, 55vh, 500px); margin-top: 15px; }
 #vacio { padding: 28px 0; }
@@ -93,12 +93,15 @@ footer a { color: var(--exterior); }
             <button type="button" data-dias="1" aria-pressed="true">24 h</button>
             <button type="button" data-dias="7" aria-pressed="false">7 días</button>
             <button type="button" data-dias="30" aria-pressed="false">30 días</button>
+            <button type="button" id="vista-anual" aria-pressed="false" aria-controls="selector-anio">Año</button>
+            <label class="selector-dia" id="selector-anio" hidden>Año <select id="anio-grafica"></select></label>
             <label class="selector-dia">Día <input id="dia-grafica" type="date"></label>
           </div>
         </div>
         <p id="vacio" hidden>Todavía no hay lecturas en este periodo.</p>
         <div id="grafica" hidden><canvas id="grafico" role="img" aria-label="Temperaturas interior, objetivo y exterior en grados Celsius"></canvas></div>
-        <p class="nota">El tramo rojo más grueso indica que el relé estaba encendido en la muestra.</p>
+        <p class="nota" id="nota-rele">El tramo rojo más grueso indica que el relé estaba encendido en la muestra.</p>
+        <p class="nota" id="nota-anual" hidden>Cada punto muestra la temperatura media del día. Un punto rojo en la línea objetivo indica que hubo calefacción ese día.</p>
         <p class="nota" id="actualizacion"></p>
       </section>
       <section class="tarjeta encendido" aria-labelledby="titulo-encendido">
@@ -134,12 +137,15 @@ const diaUrretxu = new Intl.DateTimeFormat("sv-SE", {
   timeZone: "Europe/Madrid", year: "numeric", month: "2-digit", day: "2-digit",
 });
 const fechaTabla = new Intl.DateTimeFormat("es-ES", {
-  timeZone: "UTC", weekday: "short", day: "numeric", month: "short",
+  timeZone: "UTC", weekday: "short", day: "numeric", month: "short", year: "numeric",
 });
 const grados = new Intl.NumberFormat("es-ES", { minimumFractionDigits: 1, maximumFractionDigits: 1 });
 const minMs = 60_000;
 const diaMs = 24 * 60 * minMs;
 const selectorDia = porId("dia-grafica");
+const vistaAnual = porId("vista-anual");
+const selectorAnio = porId("anio-grafica");
+let modoAnual = false;
 const desfaseMadrid = new Intl.DateTimeFormat("es-ES", {
   timeZone: "Europe/Madrid", timeZoneName: "longOffset",
 });
@@ -186,15 +192,34 @@ async function lecturas(desde, hasta, campos = "rele_encendido,calefaccion_segun
   return filas;
 }
 
+async function primeraLectura() {
+  const { data, error } = await cliente.from("temperaturas")
+    .select("fecha").order("fecha", { ascending: true }).limit(1);
+  if (error) throw error;
+  return data[0]?.fecha;
+}
+
+function mostrarVistaAnual(activa) {
+  modoAnual = activa;
+  vistaAnual.setAttribute("aria-pressed", String(activa));
+  porId("selector-anio").hidden = !activa;
+}
+
+function segundosEncendida(dato) {
+  return dato.segundosContador ?? (dato.muestras ? dato.minutos * 60 : null);
+}
+
 function tiemposDiarios(filas, hasta, numeroDias, hoy) {
   const primerDia = Date.parse(hoy + "T00:00:00Z");
   const diasPorFecha = new Map();
   for (let i = 0; i < numeroDias; i++) {
     const dia = new Date(primerDia - i * 24 * 60 * minMs);
     const clave = dia.toISOString().slice(0, 10);
-    diasPorFecha.set(clave, { dia, minutos: 0, muestras: 0, segundosContador: null });
+    const siguiente = new Date(+dia + diaMs).toISOString().slice(0, 10);
+    const fin = Math.min(+hasta, +inicioDiaMadrid(siguiente));
+    diasPorFecha.set(clave, { dia, fin, minutos: 0, muestras: 0, segundosContador: null });
   }
-  for (const fila of filas) {
+  for (const [indice, fila] of filas.entries()) {
     const instante = Date.parse(fila.fecha);
     const dato = diasPorFecha.get(diaUrretxu.format(instante));
     if (!dato) continue;
@@ -204,15 +229,17 @@ function tiemposDiarios(filas, hasta, numeroDias, hoy) {
     if (typeof fila.rele_encendido !== "boolean") continue;
     dato.muestras++;
     if (fila.rele_encendido) {
-      dato.minutos += Math.min(5, Math.max(0, (+hasta - instante) / minMs));
+      const siguiente = filas[indice + 1]?.fecha;
+      const fin = Math.min(dato.fin, instante + 5 * minMs, siguiente ? Date.parse(siguiente) : Infinity);
+      dato.minutos += Math.max(0, (fin - instante) / minMs);
     }
   }
   return [...diasPorFecha.values()];
 }
 
-function textoTiempo(dato) {
-  if (!dato || (dato.segundosContador == null && !dato.muestras)) return "Sin datos";
-  const minutos = Math.floor(dato.segundosContador == null ? dato.minutos : dato.segundosContador / 60);
+function textoTiempo(segundos) {
+  if (segundos == null) return "Sin datos";
+  const minutos = Math.floor(segundos / 60);
   return Math.floor(minutos / 60) + " h " + (minutos % 60) + " min";
 }
 
@@ -230,15 +257,46 @@ function dibujarEncendido(resumen) {
     nombre.scope = "row";
     nombre.textContent = fechaTabla.format(dato.dia);
     const tiempo = document.createElement("td");
-    tiempo.textContent = textoTiempo(dato);
+    tiempo.textContent = textoTiempo(segundosEncendida(dato));
     fila.append(nombre, tiempo);
     porId("encendido-dias").append(fila);
   }
 }
 
-function dibujar(filas, desde, hasta, diaSeleccionado = "") {
+function mediasDiarias(filas, resumen) {
+  const totales = new Map();
+  for (const fila of filas) {
+    const dia = diaUrretxu.format(Date.parse(fila.fecha));
+    if (!totales.has(dia)) totales.set(dia, {});
+    const totalesDia = totales.get(dia);
+    for (const { campo } of series) {
+      if (!Number.isFinite(fila[campo])) continue;
+      const total = totalesDia[campo] ??= { suma: 0, muestras: 0 };
+      total.suma += fila[campo];
+      total.muestras++;
+    }
+  }
+  return resumen.slice().reverse().map((dato) => {
+    const clave = dato.dia.toISOString().slice(0, 10);
+    const totalesDia = totales.get(clave);
+    const punto = { x: +inicioDiaMadrid(clave), calefaccion: segundosEncendida(dato) > 0 };
+    for (const { campo } of series) {
+      const total = totalesDia?.[campo];
+      punto[campo] = total ? total.suma / total.muestras : null;
+    }
+    return punto;
+  });
+}
+
+function dibujar(filas, desde, hasta, diaSeleccionado = "", anioSeleccionado = "") {
+  const ultimoDia = hasta ? diaSeleccionado || diaUrretxu.format(anioSeleccionado ? Math.max(+desde, +hasta - 1) : hasta) : "";
+  const numeroDias = anioSeleccionado
+    ? (Date.parse(ultimoDia) - Date.parse(anioSeleccionado + "-01-01")) / diaMs + 1
+    : diaSeleccionado ? 1 : dias;
+  porId("nota-rele").hidden = Boolean(anioSeleccionado);
+  porId("nota-anual").hidden = !anioSeleccionado || filas.length === 0;
   const resumen = hasta
-    ? tiemposDiarios(filas, hasta, diaSeleccionado ? 1 : dias, diaSeleccionado || diaUrretxu.format(hasta))
+    ? tiemposDiarios(filas, hasta, numeroDias, ultimoDia)
     : [];
   dibujarEncendido(resumen);
   if (desde) filas = filas.filter((fila) => Date.parse(fila.fecha) >= +desde);
@@ -257,24 +315,26 @@ function dibujar(filas, desde, hasta, diaSeleccionado = "") {
   grafico = undefined;
   if (!ultima) return;
 
-  const formatoEje = diaSeleccionado || dias === 1 ? hora : fecha;
-  const puntos = [];
-  function cerrarTramo(punto) {
-    const fin = Math.min(punto.x + 5 * minMs, +hasta);
-    if (punto.rele_encendido === true && fin > punto.x) {
-      puntos.push({ x: fin, objetivo: punto.objetivo, rele_encendido: true });
+  const formatoEje = !anioSeleccionado && (diaSeleccionado || dias === 1) ? hora : fecha;
+  const puntos = anioSeleccionado ? mediasDiarias(filas, resumen) : [];
+  if (!anioSeleccionado) {
+    function cerrarTramo(punto) {
+      const fin = Math.min(punto.x + 5 * minMs, +hasta);
+      if (punto.rele_encendido === true && fin > punto.x) {
+        puntos.push({ x: fin, objetivo: punto.objetivo, rele_encendido: true });
+      }
     }
-  }
-  for (const fila of filas) {
-    const x = Date.parse(fila.fecha);
-    const anterior = puntos.at(-1);
-    if (anterior && x - anterior.x > 8 * minMs) {
-      cerrarTramo(anterior);
-      puntos.push({ x: anterior.x + 5 * minMs + 1 });
+    for (const fila of filas) {
+      const x = Date.parse(fila.fecha);
+      const anterior = puntos.at(-1);
+      if (anterior && x - anterior.x > 8 * minMs) {
+        cerrarTramo(anterior);
+        puntos.push({ x: anterior.x + 5 * minMs + 1 });
+      }
+      puntos.push({ ...fila, x });
     }
-    puntos.push({ ...fila, x });
+    cerrarTramo(puntos.at(-1));
   }
-  cerrarTramo(puntos.at(-1));
 
   grafico = new Chart(porId("grafico"), {
     type: "line",
@@ -284,14 +344,17 @@ function dibujar(filas, desde, hasta, diaSeleccionado = "") {
         data: puntos.map((punto) => ({ x: punto.x, y: punto[campo] ?? null, rele: punto.rele_encendido })),
         borderColor: color,
         backgroundColor: color,
-        pointRadius: puntos.length === 1 ? 3 : 0,
+        pointRadius: anioSeleccionado ? ({ dataIndex }) => campo === "objetivo" && puntos[dataIndex]?.calefaccion ? 3 : 1.5 : puntos.length === 1 ? 3 : 0,
+        pointBackgroundColor: anioSeleccionado && campo === "objetivo"
+          ? ({ dataIndex }) => puntos[dataIndex]?.calefaccion ? "#ff626b" : color
+          : color,
         pointHoverRadius: 4,
         borderWidth: 2,
-        segment: campo === "objetivo" ? {
+        segment: !anioSeleccionado && campo === "objetivo" ? {
           borderColor: ({ p0DataIndex }) => puntos[p0DataIndex].rele_encendido === true ? "#ff626b" : color,
           borderWidth: ({ p0DataIndex }) => puntos[p0DataIndex].rele_encendido === true ? 5 : 2,
         } : undefined,
-        stepped: escalon ?? false,
+        stepped: anioSeleccionado ? false : escalon ?? false,
         spanGaps: false,
       })),
     },
@@ -309,9 +372,11 @@ function dibujar(filas, desde, hasta, diaSeleccionado = "") {
             boxWidth: 14,
             generateLabels(grafica) {
               const etiquetas = Chart.defaults.plugins.legend.labels.generateLabels(grafica);
-              if (diaSeleccionado) {
+              if (diaSeleccionado || anioSeleccionado) {
+                const segundos = resumen.map(segundosEncendida).filter((valor) => valor != null);
+                const total = segundos.length ? segundos.reduce((suma, valor) => suma + valor, 0) : null;
                 const objetivo = etiquetas.find((etiqueta) => etiqueta.text === "Objetivo");
-                if (objetivo) objetivo.text += " · Calefacción: " + textoTiempo(resumen[0]);
+                if (objetivo) objetivo.text += " · Calefacción: " + textoTiempo(total);
               }
               return etiquetas;
             },
@@ -321,7 +386,7 @@ function dibujar(filas, desde, hasta, diaSeleccionado = "") {
           callbacks: {
             title: (items) => {
               const instante = items[0].parsed.x;
-              return fecha.format(instante) + ", " + hora.format(instante);
+              return anioSeleccionado ? fecha.format(instante) : fecha.format(instante) + ", " + hora.format(instante);
             },
             label: (item) => item.dataset.label + " · " + grados.format(item.parsed.y) + " °C",
           },
@@ -348,6 +413,37 @@ function dibujar(filas, desde, hasta, diaSeleccionado = "") {
   });
 }
 
+async function dibujarAnio(ahora, actual) {
+  const primera = await primeraLectura();
+  if (actual !== peticion) return;
+  const anioActual = diaUrretxu.format(ahora).slice(0, 4);
+  const primerAnio = primera ? diaUrretxu.format(Date.parse(primera)).slice(0, 4) : anioActual;
+  const elegido = selectorAnio.value || anioActual;
+  const opciones = [];
+  for (let anio = Number(anioActual); anio >= Number(primerAnio); anio--) {
+    opciones.push(new Option(String(anio), String(anio)));
+  }
+  selectorAnio.replaceChildren(...opciones);
+  selectorAnio.value = elegido >= primerAnio && elegido <= anioActual ? elegido : anioActual;
+  const anio = selectorAnio.value;
+  const desde = inicioDiaMadrid(anio + "-01-01");
+  const hasta = new Date(Math.min(+ahora, +inicioDiaMadrid((Number(anio) + 1) + "-01-01")));
+  const consultas = [];
+  for (let mes = 0; primera && mes < 12; mes++) {
+    const inicioMes = inicioDiaMadrid(new Date(Date.UTC(Number(anio), mes, 1)).toISOString().slice(0, 10));
+    const finMes = inicioDiaMadrid(new Date(Date.UTC(Number(anio), mes + 1, 1)).toISOString().slice(0, 10));
+    const inicio = new Date(Math.max(+inicioMes, Date.parse(primera)));
+    const fin = new Date(Math.min(+finMes, +hasta));
+    if (inicio < fin) consultas.push([inicio, fin]);
+  }
+  const filas = [];
+  for (let i = 0; i < consultas.length && actual === peticion; i += 4) {
+    const meses = await Promise.all(consultas.slice(i, i + 4).map(([inicio, fin]) => lecturas(inicio, fin)));
+    for (const mes of meses) filas.push(...mes);
+  }
+  if (actual === peticion) dibujar(filas, desde, hasta, "", anio);
+}
+
 async function actualizar() {
   if (!usuario) return;
   const actual = ++peticion;
@@ -362,11 +458,14 @@ async function actualizar() {
   porId("panel").setAttribute("aria-busy", "true");
   estado("Cargando lecturas…");
   try {
-    const margen = diaSeleccionado ? desde : new Date(+desde - 60 * minMs);
-    const filas = await lecturas(margen, hasta);
-    if (actual !== peticion) return;
-    dibujar(filas, desde, hasta, diaSeleccionado);
-    estado();
+    if (modoAnual) {
+      await dibujarAnio(ahora, actual);
+    } else {
+      const margen = diaSeleccionado ? desde : new Date(+desde - 60 * minMs);
+      const filas = await lecturas(margen, hasta);
+      if (actual === peticion) dibujar(filas, desde, hasta, diaSeleccionado);
+    }
+    if (actual === peticion) estado();
   } catch {
     if (actual === peticion) estado("No se pudo consultar el histórico. Puedes volver a seleccionar el periodo para reintentar.");
   } finally {
@@ -411,6 +510,7 @@ function iniciar() {
 
   for (const boton of periodos) {
     boton.addEventListener("click", () => {
+      mostrarVistaAnual(false);
       selectorDia.value = "";
       dias = Number(boton.dataset.dias);
       for (const otro of periodos) otro.setAttribute("aria-pressed", String(otro === boton));
@@ -418,8 +518,17 @@ function iniciar() {
     });
   }
 
+  vistaAnual.addEventListener("click", () => {
+    mostrarVistaAnual(true);
+    selectorDia.value = "";
+    for (const boton of periodos) boton.setAttribute("aria-pressed", "false");
+    actualizar();
+  });
+  selectorAnio.addEventListener("change", actualizar);
+
   selectorDia.addEventListener("change", () => {
     if (!selectorDia.validity.valid) return;
+    mostrarVistaAnual(false);
     for (const boton of periodos) {
       boton.setAttribute("aria-pressed", String(!selectorDia.value && Number(boton.dataset.dias) === dias));
     }
@@ -459,7 +568,7 @@ function iniciar() {
     setTimeout(() => aplicarSesion(sesion), 0);
   });
   setInterval(() => {
-    if (!document.hidden) actualizar();
+    if (!document.hidden && !modoAnual) actualizar();
   }, 5 * minMs);
 }
 
