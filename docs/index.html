@@ -1,0 +1,335 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>Temperaturas de casa · Urretxu</title>
+  <style>
+:root {
+  font-family: system-ui, sans-serif;
+  color: #eef3fa;
+  background: #101722;
+  --superficie: #172231;
+  --borde: #2c3c50;
+  --texto-secundario: #aab9cd;
+  --interior: #67e2bb;
+  --objetivo: #ffd078;
+  --exterior: #8bb9ff;
+}
+*, *::before, *::after { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body { margin: 0; }
+main { max-width: 1100px; margin: 0 auto; padding: clamp(18px, 5vw, 68px) 18px; }
+header, .barra { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+header { margin-bottom: 24px; }
+h1, h2, p { margin: 0; }
+h1 { font-size: clamp(1.9rem, 5vw, 3.5rem); line-height: 1.12; letter-spacing: -.035em; }
+h2 { font-size: 1.05rem; }
+.lugar { color: var(--texto-secundario); margin-bottom: 6px; }
+.tarjeta { background: var(--superficie); border: 1px solid var(--borde); border-radius: 16px; padding: clamp(12px, 3vw, 22px); }
+.lecturas { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: clamp(6px, 2vw, 14px); margin-bottom: 16px; }
+.lecturas h2 { font-size: clamp(.85rem, 2.5vw, 1.05rem); }
+.lecturas p { font-size: clamp(1.25rem, 4vw, 2.3rem); font-weight: 700; white-space: nowrap; margin-top: 4px; font-variant-numeric: tabular-nums; }
+.interior p { color: var(--interior); }
+.objetivo p { color: var(--objetivo); }
+.exterior p { color: var(--exterior); }
+button, input { font: inherit; border: 1px solid var(--borde); border-radius: 9px; }
+button { cursor: pointer; font-weight: 600; padding: 8px 13px; background: #c3d7ff; color: #132139; }
+button:disabled { cursor: wait; opacity: .6; }
+button:focus-visible, input:focus-visible, a:focus-visible { outline: 2px solid var(--exterior); outline-offset: 2px; }
+.secundario, .periodos button { background: #19283a; color: #eef3fa; }
+.periodos { display: flex; gap: 5px; }
+.periodos button[aria-pressed="true"] { background: #c3d7ff; color: #132139; }
+#grafica { position: relative; height: clamp(290px, 55vh, 500px); margin-top: 15px; }
+#vacio { padding: 28px 0; }
+#estado { margin-bottom: 16px; padding: 12px; background: #26344a; border-radius: 9px; }
+#acceso { display: grid; gap: 8px; max-width: 370px; }
+#acceso h2 { margin-bottom: 6px; }
+#acceso input { padding: 9px; background: #101722; color: #eef3fa; min-width: 0; }
+#acceso button { margin-top: 8px; }
+.nota, footer { color: var(--texto-secundario); font-size: .875rem; }
+.nota { margin-top: 11px; }
+footer { margin-top: 12px; }
+footer a { color: var(--exterior); }
+</style>
+  <script defer src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.49.4/dist/umd/supabase.js"></script>
+  <script defer src="https://cdn.jsdelivr.net/npm/chart.js@4.4.9/dist/chart.umd.js"></script>
+  <script defer src="config.js"></script>
+</head>
+<body>
+  <main>
+    <header>
+      <div><p class="lugar">Urretxu, Gipuzkoa</p><h1>Temperaturas de casa</h1></div>
+      <button type="button" id="salir" class="secundario" hidden>Cerrar sesión</button>
+    </header>
+    <p id="estado" role="status" hidden></p>
+
+    <form id="acceso" class="tarjeta" hidden>
+      <h2>Iniciar sesión</h2>
+      <label for="correo">Correo electrónico</label>
+      <input id="correo" name="email" type="email" autocomplete="username" required>
+      <label for="clave">Contraseña</label>
+      <input id="clave" name="password" type="password" autocomplete="current-password" required>
+      <button type="submit">Entrar</button>
+    </form>
+
+    <section id="panel" aria-label="Histórico de temperaturas" hidden>
+      <div class="lecturas">
+        <article class="tarjeta interior"><h2>Interior</h2><p id="casa">—</p></article>
+        <article class="tarjeta objetivo"><h2>Objetivo</h2><p id="objetivo">—</p></article>
+        <article class="tarjeta exterior"><h2>Exterior</h2><p id="exterior">—</p></article>
+      </div>
+      <section class="tarjeta historico" aria-labelledby="titulo-grafica">
+        <div class="barra">
+          <h2 id="titulo-grafica">Evolución</h2>
+          <div class="periodos" role="group" aria-label="Periodo de la gráfica">
+            <button type="button" data-dias="1" aria-pressed="true">24 h</button>
+            <button type="button" data-dias="7" aria-pressed="false">7 días</button>
+            <button type="button" data-dias="30" aria-pressed="false">30 días</button>
+          </div>
+        </div>
+        <p id="vacio" hidden>Todavía no hay lecturas en este periodo.</p>
+        <div id="grafica" hidden><canvas id="grafico" role="img" aria-label="Temperaturas interior, objetivo y exterior en grados Celsius"></canvas></div>
+        <p class="nota" id="actualizacion"></p>
+      </section>
+      <footer>Temperatura exterior estimada por <a href="https://open-meteo.com/">Open-Meteo</a>.</footer>
+    </section>
+  </main>
+<script>
+document.addEventListener("DOMContentLoaded", function () {
+"use strict";
+
+const porId = (id) => document.getElementById(id);
+const periodos = [...document.querySelectorAll("[data-dias]")];
+const series = [
+  { campo: "casa", nombre: "Interior", color: "#67e2bb" },
+  { campo: "objetivo", nombre: "Objetivo", color: "#ffd078", escalon: "after" },
+  { campo: "exterior", nombre: "Exterior", color: "#8bb9ff" },
+];
+const hora = new Intl.DateTimeFormat("es-ES", {
+  timeZone: "Europe/Madrid", hour: "2-digit", minute: "2-digit",
+});
+const fecha = new Intl.DateTimeFormat("es-ES", {
+  timeZone: "Europe/Madrid", day: "numeric", month: "short",
+});
+const grados = new Intl.NumberFormat("es-ES", { minimumFractionDigits: 1, maximumFractionDigits: 1 });
+const minMs = 60_000;
+let cliente;
+let usuario;
+let dias = 1;
+let peticion = 0;
+let grafico;
+
+function estado(texto = "") {
+  const aviso = porId("estado");
+  aviso.textContent = texto;
+  aviso.hidden = !texto;
+}
+
+async function lecturas(desde, hasta) {
+  const filas = [];
+  let cursor = null;
+  do {
+    let consulta = cliente.from("temperaturas")
+      .select("fecha,casa,objetivo,exterior")
+      .gte("fecha", desde.toISOString())
+      .lte("fecha", hasta.toISOString())
+      .order("fecha", { ascending: true })
+      .limit(1000);
+    if (cursor) consulta = consulta.gt("fecha", cursor);
+    const { data, error } = await consulta;
+    if (error) throw error;
+    if (data.length === 0) break;
+    filas.push(...data);
+    cursor = data.at(-1).fecha;
+  } while (true);
+  return filas;
+}
+
+function dibujar(filas, desde, hasta) {
+  const ultima = filas.at(-1);
+  for (const { campo } of series) {
+    const valor = ultima?.[campo];
+    porId(campo).textContent = valor == null ? "—" : grados.format(valor) + "°";
+  }
+
+  porId("actualizacion").textContent = ultima
+    ? "Última muestra · " + fecha.format(new Date(ultima.fecha)) + ", " + hora.format(new Date(ultima.fecha))
+    : "";
+  porId("vacio").hidden = Boolean(ultima);
+  porId("grafica").hidden = !ultima;
+  grafico?.destroy();
+  grafico = undefined;
+  if (!ultima) return;
+
+  const formatoEje = dias === 1 ? hora : fecha;
+  const puntos = [];
+  for (const fila of filas) {
+    const x = Date.parse(fila.fecha);
+    const anterior = puntos.at(-1);
+    if (anterior && x - anterior.x > 8 * minMs) puntos.push({ x: anterior.x + 5 * minMs });
+    puntos.push({ ...fila, x });
+  }
+
+  grafico = new Chart(porId("grafico"), {
+    type: "line",
+    data: {
+      datasets: series.map(({ campo, nombre, color, escalon }) => ({
+        label: nombre,
+        data: puntos.map((punto) => ({ x: punto.x, y: punto[campo] ?? null })),
+        borderColor: color,
+        backgroundColor: color,
+        pointRadius: puntos.length === 1 ? 3 : 0,
+        pointHoverRadius: 4,
+        borderWidth: 2,
+        stepped: escalon ?? false,
+        spanGaps: false,
+      })),
+    },
+    options: {
+      parsing: false,
+      normalized: true,
+      animation: false,
+      responsive: true,
+      maintainAspectRatio: false,
+      interaction: { mode: "index", intersect: false },
+      plugins: {
+        legend: { labels: { color: "#eef3fa", boxWidth: 14 } },
+        tooltip: {
+          callbacks: {
+            title: (items) => {
+              const instante = items[0].parsed.x;
+              return fecha.format(instante) + ", " + hora.format(instante);
+            },
+            label: (item) => item.dataset.label + " · " + grados.format(item.parsed.y) + " °C",
+          },
+        },
+      },
+      scales: {
+        x: {
+          type: "linear",
+          min: +desde,
+          max: +hasta,
+          grid: { color: "#2c3c50" },
+          ticks: {
+            color: "#aab9cd",
+            maxTicksLimit: 6,
+            callback: (valor) => formatoEje.format(valor),
+          },
+        },
+        y: {
+          grid: { color: "#2c3c50" },
+          ticks: { color: "#aab9cd", callback: (valor) => grados.format(valor) + " °C" },
+        },
+      },
+    },
+  });
+}
+
+async function actualizar() {
+  if (!usuario) return;
+  const actual = ++peticion;
+  const hasta = new Date();
+  const desde = new Date(+hasta - dias * 24 * 60 * minMs);
+  porId("panel").setAttribute("aria-busy", "true");
+  estado("Cargando lecturas…");
+  try {
+    const filas = await lecturas(desde, hasta);
+    if (actual !== peticion) return;
+    dibujar(filas, desde, hasta);
+    estado();
+  } catch {
+    if (actual === peticion) estado("No se pudo consultar el histórico. Puedes volver a seleccionar el periodo para reintentar.");
+  } finally {
+    if (actual === peticion) porId("panel").removeAttribute("aria-busy");
+  }
+}
+
+function aplicarSesion(sesion) {
+  const nuevoUsuario = sesion?.user.id ?? null;
+  if (usuario === nuevoUsuario) return;
+  ++peticion;
+  usuario = nuevoUsuario;
+  porId("panel").hidden = !usuario;
+  porId("salir").hidden = !usuario;
+  porId("acceso").hidden = Boolean(usuario);
+  dibujar([], null, null);
+  if (usuario) {
+    actualizar();
+  } else {
+    porId("panel").removeAttribute("aria-busy");
+    estado();
+  }
+}
+
+function iniciar() {
+  const config = window.TERMOSTATO_CONFIG;
+  if (!config?.supabaseUrl || !config?.supabasePublicKey) {
+    estado("El panel está pendiente de conectar a Supabase.");
+    return;
+  }
+  if (!window.supabase || !window.Chart) {
+    estado("No se pudieron cargar los componentes del panel. Recarga la página.");
+    return;
+  }
+
+  try {
+    cliente = window.supabase.createClient(config.supabaseUrl, config.supabasePublicKey);
+  } catch {
+    estado("Revisa la URL y la clave pública de Supabase en config.js.");
+    return;
+  }
+
+  for (const boton of periodos) {
+    boton.addEventListener("click", () => {
+      dias = Number(boton.dataset.dias);
+      for (const otro of periodos) otro.setAttribute("aria-pressed", String(otro === boton));
+      actualizar();
+    });
+  }
+
+  porId("acceso").addEventListener("submit", async (evento) => {
+    evento.preventDefault();
+    const formulario = evento.currentTarget;
+    const boton = formulario.querySelector("button");
+    const credenciales = new FormData(formulario);
+    boton.disabled = true;
+    estado("Iniciando sesión…");
+    try {
+      const { error } = await cliente.auth.signInWithPassword({
+        email: credenciales.get("email"), password: credenciales.get("password"),
+      });
+      if (error) estado("No se pudo iniciar sesión. Comprueba tu correo y contraseña.");
+      else formulario.reset();
+    } catch {
+      estado("No se pudo conectar. Inténtalo de nuevo.");
+    } finally {
+      boton.disabled = false;
+    }
+  });
+
+  porId("salir").addEventListener("click", async () => {
+    try {
+      const { error } = await cliente.auth.signOut({ scope: "local" });
+      if (error) estado("No se pudo cerrar la sesión.");
+    } catch {
+      estado("No se pudo cerrar la sesión.");
+    }
+  });
+
+  cliente.auth.onAuthStateChange((_evento, sesion) => {
+    // Las consultas de Supabase se ejecutan fuera del callback de autenticación.
+    setTimeout(() => aplicarSesion(sesion), 0);
+  });
+  setInterval(() => {
+    if (!document.hidden) actualizar();
+  }, 5 * minMs);
+}
+
+iniciar();
+
+});
+</script>
+</body>
+</html>
